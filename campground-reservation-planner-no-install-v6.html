@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Campground Reservation Planner — No Install</title>
+  <!-- Tailwind (CDN) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- React 18 + ReactDOM (CDN) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <!-- Babel (so we can write JSX inline) -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-slate-50 text-slate-900">
+  <div id="root"></div>
+
+  <script type="text/babel">
+  const { useEffect, useMemo, useState } = React;
+
+  const DEFAULT_TZ = "America/Phoenix";
+
+  function tzNote(tz) {
+    return tz === DEFAULT_TZ ? "(Arizona time – no DST)" : "";
+  }
+
+  const initialParks = [];
+
+  const fmtDateTime = (d) => new Intl.DateTimeFormat(undefined, {
+    year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit"
+  }).format(d);
+
+  const parseLocalDate = (val) => {
+    if (!val) return null;
+    const [y, m, d] = val.split("-").map(Number);
+    if (!y || !m || !d) return null;
+    return new Date(y, m - 1, d);
+  };
+
+  const parseLocalTime = (val) => {
+    if (!val) return { h: 0, min: 0 };
+    const [h, min] = val.split(":").map(Number);
+    return { h: h ?? 0, min: min ?? 0 };
+  };
+
+  function addMonths(date, months) {
+    const d = new Date(date);
+    const day = d.getDate();
+    d.setMonth(d.getMonth() + months);
+    if (d.getDate() < day) d.setDate(0);
+    return d;
+  }
+
+  function withTZ(date, tz, h = 0, min = 0) {
+    const locale = undefined;
+    const parts = new Intl.DateTimeFormat(locale, {
+      timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit"
+    }).formatToParts(date);
+    const y = Number(parts.find(p => p.type === "year").value);
+    const m = Number(parts.find(p => p.type === "month").value);
+    const d = Number(parts.find(p => p.type === "day").value);
+    const asLocal = new Date(y, m - 1, d, h, min, 0, 0);
+    const tzOffsetMinutes = getTZOffsetMinutes(tz, asLocal);
+    const utcMs = asLocal.getTime() - tzOffsetMinutes * 60 * 1000;
+    return new Date(utcMs);
+  }
+
+  function getTZOffsetMinutes(tz, date) {
+    const f = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hour12: false
+    });
+    const parts = f.formatToParts(date);
+    const y = Number(parts.find(p => p.type === "year").value);
+    const m = Number(parts.find(p => p.type === "month").value);
+    const d = Number(parts.find(p => p.type === "day").value);
+    const h = Number(parts.find(p => p.type === "hour").value);
+    const min = Number(parts.find(p => p.type === "minute").value);
+    const inTZ = Date.UTC(y, m - 1, d, h, min);
+    return (inTZ - date.getTime()) / 60000;
+  }
+
+  function download(filename, text) {
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function makeICS({ title, description, start, end }) {
+    const dtstamp = new Date();
+    const fmt = (dt) => dt.toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
+    const uid = `${Math.random().toString(36).slice(2)}@camp-reserve`
+    return [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Campground Reservation Planner//EN",
+      "BEGIN:VEVENT",
+      `UID:${uid}`,
+      `DTSTAMP:${fmt(dtstamp)}`,
+      `DTSTART:${fmt(start)}`,
+      `DTEND:${fmt(end)}`,
+      `SUMMARY:${escapeICS(title)}`,
+      description ? `DESCRIPTION:${escapeICS(description)}` : undefined,
+      "END:VEVENT",
+      "END:VCALENDAR"
+    ].filter(Boolean).join("\\r\\n");
+  }
+
+  function escapeICS(str) {
+    return String(str).replace(/\\\\/g, "\\\\\\\\").replace(/\\n/g, "\\\\n").replace(/,/g, "\\\\,").replace(/;/g, "\\\\;");
+  }
+
+  function computeOpenDate(rule, arrivalDate) {
+    if (!rule || !arrivalDate) return null;
+    const tz = rule.tz || DEFAULT_TZ;
+    const { h, min } = parseLocalTime(rule.openTime || "07:00");
+
+    if (rule.type === "fixed_open") {
+      const base = parseLocalDate(rule.fixedOpenLocal);
+      if (!base) return null;
+      return withTZ(base, tz, h, min);
+    }
+    if (rule.type === "rolling_months") {
+      const months = Number(rule.monthsBefore || 6) * -1;
+      const targetDay = addMonths(arrivalDate, months);
+      return withTZ(targetDay, tz, h, min);
+    }
+    if (rule.type === "monthly_release") {
+      const releaseDay = Number(rule.releaseDay || 1);
+      const monthsAhead = Number(rule.monthsAhead || 1);
+      const forMonth = new Date(arrivalDate.getFullYear(), arrivalDate.getMonth(), 1);
+      forMonth.setMonth(forMonth.getMonth() - monthsAhead);
+      const releaseDate = new Date(forMonth.getFullYear(), forMonth.getMonth(), releaseDay);
+      return withTZ(releaseDate, tz, h, min);
+    }
+    return null;
+  }
+
+  function App() {
+    const [parks, setParks] = useState(() => {
+      try {
+        const raw = localStorage.getItem("crp.parks");
+        return raw ? JSON.parse(raw) : initialParks;
+      } catch {
+        return initialParks;
+      }
+    });
+    const [filterText, setFilterText] = useState("");
+    const [now, setNow] = useState(new Date());
+
+    useEffect(() => {
+      localStorage.setItem("crp.parks", JSON.stringify(parks));
+    }, [parks]);
+
+    useEffect(() => {
+      const id = setInterval(() => setNow(new Date()), 60 * 1000);
+      return () => clearInterval(id);
+    }, []);
+
+    const filtered = useMemo(() => {
+      const q = filterText.trim().toLowerCase();
+      if (!q) return parks;
+      return parks.filter(p =>
+        [p.parkName, p.state, p.campground?.name, ...(p.hikes || []).map(h => h.name)]
+          .some(s => String(s || "").toLowerCase().includes(q))
+      );
+    }, [parks, filterText]);
+
+    function addNew() {
+      const id = crypto.randomUUID();
+      const newItem = {
+        id,
+        parkName: "",
+        agency: "National Park Service",
+        state: "",
+        notes: "",
+        hikes: [],
+        campground: {
+          name: "",
+          reservationUrl: "",
+          stay: { start: "", end: "" },
+          rule: { type: "rolling_months", monthsBefore: 6, openTime: "07:00", tz: DEFAULT_TZ },
+          featuresFlags: { water: "unknown", electric30: "unknown", electric50: "unknown", picnicTable: "unknown", fireRing: "unknown", showers: "unknown", dumpStation: "unknown" }
+        }
+      };
+      setParks(prev => [newItem, ...prev]);
+    }
+
+    function remove(id) {
+      setParks(prev => prev.filter(p => p.id !== id));
+    }
+
+    function upsert(updated) {
+      setParks(prev => prev.map(p => p.id === updated.id ? updated : p));
+    }
+
+    function exportJSON() {
+      download("campground-planner.json", JSON.stringify(parks, null, 2));
+    }
+
+    function importJSON(e) {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const data = JSON.parse(reader.result);
+          if (Array.isArray(data)) setParks(data);
+          else alert("Invalid file format");
+        } catch (err) {
+          alert("Failed to read JSON: " + err.message);
+        }
+      };
+      reader.readAsText(file);
+    }
+
+    return (
+      <div className="min-h-screen">
+        <header className="sticky top-0 z-10 bg-white/80 backdrop-blur border-b border-slate-200">
+          <div className="max-w-6xl mx-auto px-4 py-3 flex items-center gap-3">
+            <div className="text-xl">⛰️</div>
+            <h1 className="text-xl font-semibold">Campground Reservation Planner</h1>
+            <div className="ml-auto flex items-center gap-2">
+              <button onClick={addNew} className="inline-flex items-center gap-2 rounded-2xl px-3 py-2 bg-slate-900 text-white hover:bg-slate-800 shadow-sm">
+                ➕ Add Park
+              </button>
+              <button onClick={exportJSON} className="inline-flex items-center gap-2 rounded-2xl px-3 py-2 bg-white border hover:bg-slate-50">
+                ⬇️ Export JSON
+              </button>
+              <label className="inline-flex items-center gap-2 rounded-2xl px-3 py-2 bg-white border hover:bg-slate-50 cursor-pointer">
+                ⬆️ Import JSON
+                <input type="file" accept="application/json" className="hidden" onChange={importJSON} />
+              </label>
+            </div>
+          </div>
+        </header>
+
+        <main className="max-w-6xl mx-auto p-4">
+          <div className="mb-4">
+            <input
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              placeholder="Search parks, hikes, campgrounds..."
+              className="w-full rounded-2xl border px-4 py-2"
+            />
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-4">
+            {filtered.map(item => (
+              <ParkCard key={item.id} item={item} onRemove={remove} onSave={upsert} now={now} />
+            ))}
+          </div>
+
+          {filtered.length === 0 && (
+            <div className="text-center py-20 text-slate-500">No parks yet. Click <strong>Add Park</strong> to get started.</div>
+          )}
+        </main>
+      </div>
+    );
+  }
+
+  function ParkCard({ item, onRemove, onSave, now }) {
+    const [draft, setDraft] = useState(item);
+    useEffect(() => setDraft(item), [item]);
+
+    const arrival = parseLocalDate(draft.campground?.stay?.start);
+    const openOn = React.useMemo(() => computeOpenDate(draft.campground?.rule, arrival), [draft.campground?.rule, arrival]);
+
+    const canICS = openOn && draft.parkName && draft.campground?.name;
+    const openPassed = openOn ? openOn.getTime() < now.getTime() : false;
+
+    function save() { onSave(draft); }
+    function downloadICS() {
+      if (!canICS) return;
+      const title = `BOOK: ${draft.campground.name} — ${draft.parkName}`;
+      const flags = draft.campground.featuresFlags || {};+ ("" )
+const desc = `Reservation opens for ${draft.campground.name} at ${fmtDateTime(openOn)}.\n\nStay: ${draft.campground.stay.start || "?"} → ${draft.campground.stay.end || "?"}\nFeatures: ${draft.campground.features || ""}\nHookups: ${draft.campground.hookups || ""}\nWater: ${flags.water || "unknown"}, Electric30: ${flags.electric30 || "unknown"}, Electric50: ${flags.electric50 || "unknown"}, Table: ${flags.picnicTable || "unknown"}, Fire ring: ${flags.fireRing || "unknown"}, Showers: ${flags.showers || "unknown"}, Dump: ${flags.dumpStation || "unknown"}\nURL: ${draft.campground.reservationUrl || ""}`;
+      const end = new Date(openOn.getTime() + 30 * 60 * 1000);
+      const ics = makeICS({ title, description: desc, start: openOn, end });
+      const fname = `${slugify(draft.parkName)}-${slugify(draft.campground.name)}-BOOK.ics`;
+      download(fname, ics);
+    }
+
+    return (
+      <div className="bg-white rounded-2xl border shadow-sm overflow-hidden">
+        <div className="p-4 flex items-start gap-3">
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <input
+                className="text-lg font-semibold w-full outline-none"
+                placeholder="Park name (e.g., Zion National Park)"
+                value={draft.parkName}
+                onChange={(e) => setDraft({ ...draft, parkName: e.target.value })}
+              />
+            </div>
+            <div className="mt-1 flex flex-wrap gap-2 text-sm text-slate-600">
+              <span className="inline-flex items-center gap-1">📍
+                <input className="border rounded px-2 py-0.5" placeholder="State" value={draft.state} onChange={(e)=>setDraft({...draft, state: e.target.value})}/>
+              </span>
+              <span className="inline-flex items-center gap-1">🏕️
+                <select className="border rounded px-2 py-0.5" value={draft.agency} onChange={(e)=>setDraft({...draft, agency: e.target.value})}>
+                  <option>National Park Service</option>
+                  <option>US Forest Service</option>
+                  <option>State Park</option>
+                  <option>BLM</option>
+                  <option>Other</option>
+                </select>
+              </span>
+            </div>
+
+            {/* Hikes */}
+            <section className="mt-4">
+              <div className="font-medium mb-2">Hikes</div>
+              <HikeEditor hikes={draft.hikes} onChange={(hikes)=>setDraft({...draft, hikes})}/>
+            </section>
+
+            {/* Campground */}
+            <section className="mt-4">
+              <div className="font-medium mb-2">Campground & Stay</div>
+              <div className="grid sm:grid-cols-2 gap-3">
+                <input className="border rounded px-3 py-2" placeholder="Campground name" value={draft.campground.name} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, name: e.target.value}})} />
+                <input className="border rounded px-3 py-2" placeholder="Reservation URL" value={draft.campground.reservationUrl} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, reservationUrl: e.target.value}})} />
+                <label className="border rounded px-3 py-2 flex items-center gap-2">📅 Arrival
+                  <input type="date" className="ml-auto" value={draft.campground.stay.start} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, stay:{...draft.campground.stay, start: e.target.value}}})}/>
+                </label>
+                <label className="border rounded px-3 py-2 flex items-center gap-2">📅 Depart
+                  <input type="date" className="ml-auto" value={draft.campground.stay.end} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, stay:{...draft.campground.stay, end: e.target.value}}})}/>
+                </label>
+              
+            {/* Campground Features */}
+            <div className="mt-3 border rounded-2xl p-3">
+              <div className="text-sm font-semibold mb-2">Campground Features</div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                <label className="text-sm text-slate-700 flex items-center justify-between gap-2 border rounded-2xl px-3 py-2 min-h-[44px] w-full">
+                  Water hookups
+                  <select className="ml-auto border rounded px-2 py-1"
+                    value={draft.campground.featuresFlags?.water || "unknown"}
+                    onChange={(e)=>setDraft({...draft, campground:{...draft.campground, featuresFlags:{...draft.campground.featuresFlags, water: e.target.value}}})}>
+                    <option value="unknown">Don't know</option>
+                    <option value="yes">Yes</option>
+                    <option value="no">No</option>
+                  </select>
+                </label>
+                <label className="text-sm text-slate-700 flex items-center justify-between gap-2 border rounded-2xl px-3 py-2 min-h-[44px] w-full">
+                  Electric (30A) hookups
+                  <select className="ml-auto border rounded px-2 py-1"
+                    value={draft.campground.featuresFlags?.electric30 || "unknown"}
+                    onChange={(e)=>setDraft({...draft, campground:{...draft.campground, featuresFlags:{...draft.campground.featuresFlags, electric30: e.target.value}}})}>
+                    <option value="unknown">Don't know</option>
+                    <option value="yes">Yes</option>
+                    <option value="no">No</option>
+                  </select>
+                </label>
+                <label className="text-sm text-slate-700 flex items-center justify-between gap-2 border rounded-2xl px-3 py-2 min-h-[44px] w-full">
+                  Picnic table
+                  <select className="ml-auto border rounded px-2 py-1"
+                    value={draft.campground.featuresFlags?.picnicTable || "unknown"}
+                    onChange={(e)=>setDraft({...draft, campground:{...draft.campground, featuresFlags:{...draft.campground.featuresFlags, picnicTable: e.target.value}}})}>
+                    <option value="unknown">Don't know</option>
+                    <option value="yes">Yes</option>
+                    <option value="no">No</option>
+                  </select>
+                </label>
+                <label className="text-sm text-slate-700 flex items-center justify-between gap-2 border rounded-2xl px-3 py-2 min-h-[44px] w-full">
+                  Fire ring
+                  <select className="ml-auto border rounded px-2 py-1"
+                    value={draft.campground.featuresFlags?.fireRing || "unknown"}
+                    onChange={(e)=>setDraft({...draft, campground:{...draft.campground, featuresFlags:{...draft.campground.featuresFlags, fireRing: e.target.value}}})}>
+                    <option value="unknown">Don't know</option>
+                    <option value="yes">Yes</option>
+                    <option value="no">No</option>
+                  </select>
+                </label>
+                <label className="text-sm text-slate-700 flex items-center justify-between gap-2 border rounded-2xl px-3 py-2 min-h-[44px] w-full">
+                  Showers
+                  <select className="ml-auto border rounded px-2 py-1"
+                    value={draft.campground.featuresFlags?.showers || "unknown"}
+                    onChange={(e)=>setDraft({...draft, campground:{...draft.campground, featuresFlags:{...draft.campground.featuresFlags, showers: e.target.value}}})}>
+                    <option value="unknown">Don't know</option>
+                    <option value="yes">Yes</option>
+                    <option value="no">No</option>
+                  </select>
+                </label>
+              </div>
+              <div className="mt-2 text-xs text-slate-500">Tip: If you aren't sure yet, leave as “Don't know.” You can update later.</div>
+            </div>
+</div>
+
+              <div className="mt-3 border rounded-2xl p-3">
+                <div className="text-sm font-semibold mb-2 flex items-center gap-2">🔔 Reservation window rule</div>
+                <div className="grid sm:grid-cols-3 gap-3">
+                  <select className="border rounded px-3 py-2" value={draft.campground.rule.type} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, rule:{...draft.campground.rule, type: e.target.value}}})}>
+                    <option value="rolling_months">Rolling window (N months before arrival)</option>
+                    <option value="monthly_release">Monthly release day</option>
+                    <option value="fixed_open">Fixed one-time open</option>
+                  </select>
+                  <input className="border rounded px-3 py-2" type="time" value={draft.campground.rule.openTime} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, rule:{...draft.campground.rule, openTime: e.target.value}}})} />
+                  <input className="border rounded px-3 py-2" placeholder="Timezone (IANA)" value={draft.campground.rule.tz || DEFAULT_TZ} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, rule:{...draft.campground.rule, tz: e.target.value}}})} />
+                </div>
+
+                {draft.campground.rule.type === "rolling_months" && (
+                  <div className="mt-2 grid sm:grid-cols-3 gap-3">
+                    <label className="text-sm text-slate-600 flex items-center gap-2 border rounded px-3 py-2">Months before arrival
+                      <input type="number" min={1} max={13} className="ml-auto w-24 border rounded px-2 py-1" value={draft.campground.rule.monthsBefore} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, rule:{...draft.campground.rule, monthsBefore: Number(e.target.value)}}})} />
+                    </label>
+                  </div>
+                )}
+
+                {draft.campground.rule.type === "monthly_release" && (
+                  <div className="mt-2 grid sm:grid-cols-3 gap-3">
+                    <label className="text-sm text-slate-600 flex items-center gap-2 border rounded px-3 py-2">Release day of month
+                      <input type="number" min={1} max={28} className="ml-auto w-24 border rounded px-2 py-1" value={draft.campground.rule.releaseDay || 1} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, rule:{...draft.campground.rule, releaseDay: Number(e.target.value)}}})} />
+                    </label>
+                    <label className="text-sm text-slate-600 flex items-center gap-2 border rounded px-3 py-2">Months ahead window
+                      <input type="number" min={0} max={12} className="ml-auto w-24 border rounded px-2 py-1" value={draft.campground.rule.monthsAhead || 1} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, rule:{...draft.campground.rule, monthsAhead: Number(e.target.value)}}})} />
+                    </label>
+                  </div>
+                )}
+
+                {draft.campground.rule.type === "fixed_open" && (
+                  <div className="mt-2 grid sm:grid-cols-3 gap-3">
+                    <label className="text-sm text-slate-600 flex items-center gap-2 border rounded px-3 py-2">Open date (local to TZ)
+                      <input type="date" className="ml-auto" value={draft.campground.rule.fixedOpenLocal || ""} onChange={(e)=>setDraft({...draft, campground:{...draft.campground, rule:{...draft.campground.rule, fixedOpenLocal: e.target.value}}})} />
+                    </label>
+                  </div>
+                )}
+
+                <div className="mt-2 text-xs text-slate-500">Opens at <strong>{draft.campground.rule.openTime}</strong> in <strong>{draft.campground.rule.tz || DEFAULT_TZ}</strong> {tzNote(draft.campground.rule.tz || DEFAULT_TZ)}</div>
+              </div>
+
+              <div className="mt-3 p-3 rounded-2xl bg-slate-50 border">
+                <div className="flex items-center gap-2 text-sm text-slate-700">
+                  ⏰
+                  {openOn ? (
+                    <>
+                      <span>
+                        Reservation opens: <strong>{fmtDateTime(openOn)}</strong>
+                        {openOn.getTime() < now.getTime() && <span className="ml-2 text-red-600 font-medium">(already passed)</span>}
+                      </span>
+                      <button onClick={() => navigator.clipboard.writeText(fmtDateTime(openOn))} className="ml-auto inline-flex items-center gap-1 rounded-xl px-2 py-1 border hover:bg-white">📋 Copy</button>
+                      <button disabled={!canICS} onClick={downloadICS} className="inline-flex items-center gap-1 rounded-xl px-2 py-1 border hover:bg-white disabled:opacity-50">📆 .ics</button>
+                    </>
+                  ) : (
+                    <span>Enter arrival date and rule to compute opening time.</span>
+                  )}
+                </div>
+              </div>
+            </section>
+
+            <section className="mt-4">
+              <div className="font-medium mb-2">Notes</div>
+              <textarea className="w-full border rounded-2xl px-3 py-2 min-h-[80px]" placeholder="Tips, shuttle details, site numbers to target, etc." value={draft.notes} onChange={(e)=>setDraft({...draft, notes: e.target.value})}></textarea>
+            </section>
+
+            <div className="mt-4 flex gap-2">
+              <button onClick={save} className="inline-flex items-center gap-2 rounded-2xl px-3 py-2 bg-slate-900 text-white hover:bg-slate-800">💾 Save</button>
+              <button onClick={() => onRemove(item.id)} className="ml-auto inline-flex items-center gap-2 rounded-2xl px-3 py-2 border bg-white hover:bg-rose-50 text-rose-600">🗑️ Delete</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  function slugify(str) {
+    return String(str || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+  }
+
+  function HikeEditor({ hikes, onChange }) {
+    const [local, setLocal] = useState(hikes || []);
+    useEffect(() => setLocal(hikes || []), [hikes]);
+
+    function add() {
+      setLocal(prev => [...prev, { id: crypto.randomUUID(), name: "", distanceMiles: "", elevationGainFt: "", notes: "" }]);
+    }
+    function remove(id) {
+      setLocal(prev => prev.filter(h => h.id !== id));
+    }
+    function update(id, patch) {
+      setLocal(prev => prev.map(h => h.id === id ? { ...h, ...patch } : h));
+    }
+    useEffect(() => onChange(local), [local]);
+
+    return (
+      <div className="space-y-2">
+        {local.map(h => (
+          <div key={h.id} className="grid sm:grid-cols-4 gap-2 items-center">
+            <input className="border rounded px-3 py-2" placeholder="Hike name" value={h.name} onChange={(e)=>update(h.id, { name: e.target.value })} />
+            <input className="border rounded px-3 py-2" type="number" step="0.1" placeholder="Distance (mi)" value={h.distanceMiles} onChange={(e)=>update(h.id, { distanceMiles: e.target.value })} />
+            <input className="border rounded px-3 py-2" type="number" step="10" placeholder="Elev. gain (ft)" value={h.elevationGainFt} onChange={(e)=>update(h.id, { elevationGainFt: e.target.value })} />
+            <div className="flex gap-2">
+              <input className="flex-1 border rounded px-3 py-2" placeholder="Notes" value={h.notes} onChange={(e)=>update(h.id, { notes: e.target.value })} />
+              <button onClick={()=>remove(h.id)} className="shrink-0 inline-flex items-center gap-1 rounded-xl px-2 py-1 border hover:bg-white text-rose-600">🗑️</button>
+            </div>
+          </div>
+        ))}
+        <button onClick={add} className="inline-flex items-center gap-2 rounded-xl px-3 py-2 border bg-white hover:bg-slate-50">➕ Add hike</button>
+      </div>
+    );
+  }
+
+  const root = ReactDOM.createRoot(document.getElementById("root"));
+  root.render(<App />);
+  </script>
+</body>
+</html>
